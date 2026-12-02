@@ -6,10 +6,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { CHAPTERS, GLOSSARY } from './content.js?v=clin158';
+import { CHAPTERS, GLOSSARY } from './content.js?v=clin180';
 import { initQuiz, openQuiz, quizBlocksKeys, startCheckpoint, hasCheckpoint, quizIsCheck, resetWalkthrough } from './quiz.js?v=clin49';
 
-const ASSET_V = 'clin158';
+const ASSET_V = 'clin180';
 const catalog = await (await fetch('./catalog.json?v=' + ASSET_V)).json();
 const byPO = Object.fromEntries(catalog.map(e => [e.po, e]));
 const loader = new GLTFLoader();
@@ -922,38 +922,137 @@ class Stage {
      variants ship in the same coordinate frame as the insole, so the new
      part drops into the exact seat of the old one. ---- */
   async swapCover(variant, instant = false) {
-    if (!this.addons?.length || this._swapping) return false;
+    // A lesson often asks for T1 and then T2 before the first swap finishes.
+    // Keep the latest request so the cover on screen matches the step.
+    this._pendingCover = { variant, instant };
+    if (this._swapping) return false;
     this._swapping = true;
     try {
-      if (!instant && this.sepMode !== 'separated') {
-        this.setSeparation('separated');
-        await new Promise(r => setTimeout(r, 1250));
+      while (this._pendingCover && this.addons?.length) {
+        const job = this._pendingCover;
+        this._pendingCover = null;
+        await this._swapCoverNow(job.variant, job.instant);
       }
-      let src = coverCache.get(variant.addon);
-      if (!src) {
-        const g = await loader.loadAsync('./' + variant.addon);
-        src = g.scene;
-        coverCache.set(variant.addon, src);
-      }
-      for (const a of this.addons) {
-        const fresh = src.clone(true);
-        prepMeshes(fresh, true);
-        fresh.userData.isAddon = true;
-        fresh.userData.motion = 'drape';
-        const parent = a.obj.parent;
-        parent.remove(a.obj);
-        parent.add(fresh);
-      }
-      this._prepAddons();
-      // the new part enters already airborne, then drapes down heel-first
-      this.sepMode = 'separated';
-      this.sepOffset = 46;
-      this._applySeparation(performance.now());
-      this.setSeparation('seated', instant);
       return true;
     } finally {
       this._swapping = false;
+      if (this._pendingCover) return this.swapCover(this._pendingCover.variant, this._pendingCover.instant);
     }
+  }
+
+  async _swapCoverNow(variant, instant = false) {
+    if (!instant && this.sepMode !== 'separated') {
+      this.setSeparation('separated');
+      await new Promise(r => setTimeout(r, 1250));
+    }
+    let src = coverCache.get(variant.addon);
+    if (!src) {
+      const g = await loader.loadAsync('./' + variant.addon + '?v=' + ASSET_V);
+      src = g.scene;
+      coverCache.set(variant.addon, src);
+    }
+    for (const a of this.addons) {
+      const fresh = src.clone(true);
+      prepMeshes(fresh, true);
+      fresh.userData.isAddon = true;
+      fresh.userData.motion = 'drape';
+      const parent = a.obj.parent;
+      parent.remove(a.obj);
+      parent.add(fresh);
+    }
+    this._prepAddons();
+    if (variant.code === 'T2' || variant.code === 'T3') this._darkenPoron();
+    // the new part enters already airborne, then drapes down heel-first
+    this.sepMode = 'separated';
+    this.sepOffset = 46;
+    this._applySeparation(performance.now());
+    this.setSeparation('seated', instant);
+  }
+
+  /* T2 and T3. The Poron stays a side layer under the cream top.
+     Top-face vertices are left alone so the colour never sits on the cover.
+     The side sheet is pushed out a little so that layer is easy to see. */
+  _darkenPoron() {
+    this.holder.traverse(o => {
+      if (!o.isMesh || !o.geometry?.attributes?.color || !o.geometry.index) return;
+      if (o.geometry.userData.poronDark) return;
+      const geo = o.geometry.clone();
+      const pos = geo.attributes.position;
+      const col = geo.attributes.color;
+      const idx = geo.index.array;
+      const cap = new Uint8Array(pos.count);
+      const wall = new Uint8Array(pos.count);
+      const nxA = new Float32Array(pos.count);
+      const nyA = new Float32Array(pos.count);
+      for (let i = 0; i < idx.length; i += 3) {
+        const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+        const ax = pos.getX(a), ay = pos.getY(a), az = pos.getZ(a);
+        const bx = pos.getX(b), by = pos.getY(b), bz = pos.getZ(b);
+        const cx = pos.getX(c), cy = pos.getY(c), cz = pos.getZ(c);
+        const ux = bx - ax, uy = by - ay, uz = bz - az;
+        const vx = cx - ax, vy = cy - ay, vz = cz - az;
+        const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        const nzN = nz / len;
+        if (nzN > 0.55) cap[a] = cap[b] = cap[c] = 1;
+        else if (Math.abs(nzN) < 0.45) {
+          wall[a] = wall[b] = wall[c] = 1;
+          nxA[a] += nx / len; nyA[a] += ny / len;
+          nxA[b] += nx / len; nyA[b] += ny / len;
+          nxA[c] += nx / len; nyA[c] += ny / len;
+        }
+      }
+      let pz0 = Infinity, pz1 = -Infinity;
+      for (let i = 0; i < pos.count; i++) {
+        if (cap[i]) continue;
+        const r = col.getX(i), g = col.getY(i), b = col.getZ(i);
+        if (!(b > r + 0.05 && b > g * 0.85)) continue;
+        const z = pos.getZ(i);
+        if (z < pz0) pz0 = z;
+        if (z > pz1) pz1 = z;
+      }
+      const hi = pz1 + 2.2;
+      const flare = 2.2;
+      const layer = new Float32Array(pos.count);
+      for (let i = 0; i < pos.count; i++) {
+        if (cap[i] || !wall[i]) continue;
+        const r = col.getX(i), g = col.getY(i), b = col.getZ(i);
+        const poron = b > r + 0.05 && b > g * 0.85;
+        const z = pos.getZ(i);
+        if (!poron && (z < pz0 - 0.3 || z > hi)) continue;
+        layer[i] = 1;
+        const len = Math.hypot(nxA[i], nyA[i]);
+        if (len > 1e-4) {
+          pos.setX(i, pos.getX(i) + (nxA[i] / len) * flare);
+          pos.setY(i, pos.getY(i) + (nyA[i] / len) * flare);
+        }
+      }
+      geo.setAttribute('aLayer', new THREE.Float32BufferAttribute(layer, 1));
+      pos.needsUpdate = true;
+      geo.computeBoundingSphere();
+      geo.userData.poronDark = true;
+      o.geometry = geo;
+      const mat = o.material;
+      mat.onBeforeCompile = shader => {
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', `#include <common>
+            attribute float aLayer;
+            varying float vLayer;`)
+          .replace('#include <begin_vertex>', `#include <begin_vertex>
+            vLayer = aLayer;`);
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', `#include <common>
+            varying float vLayer;`)
+          .replace('#include <tonemapping_fragment>', `#include <tonemapping_fragment>
+          {
+            float band = smoothstep(0.2, 0.7, vLayer);
+            vec3 blue = vec3(0.03, 0.42, 0.75);
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, blue, band);
+          }`);
+      };
+      mat.customProgramCacheKey = () => 'poron-side-layer-v2';
+      mat.needsUpdate = true;
+    });
   }
 
   /* ---- training mode: user-manual callouts ----
@@ -1271,6 +1370,9 @@ class Stage {
       coverSide: { t: c, el: 0.18, az: -Math.PI / 2 },
       // near-ground side view leaned to the heel — where cover thickness reads
       heelProfile: { t: lean(0.74), el: 0.06, az: 1.35 },
+      // 3/4 product view, 32.5° above horizontal, from the front-left
+      // (toe is -Z, medial arch is +X). Long lens is applied in flyTo.
+      poronEdge: { t: c, el: 32.5 * Math.PI / 180, az: Math.PI - 0.78 },
       // product-film explode: high enough to see the cover sheet and the
       // printed shell as two objects, not a knife-edge silhouette
       coverSplit: { t: lean(0.58), el: 0.28, az: 1.08 },
@@ -1307,7 +1409,7 @@ class Stage {
     const r = heelPostUnderside
       ? { t: lean(0.86), el: 1.12, az: 0.72 }
       : (R[region] || R.overview);
-    let margin = 1.08;
+    let margin = region === 'poronEdge' ? 1.06 : 1.08;
     let fitBox = b;
     if (region.startsWith('wedge')) margin = 1.2;
     if (region === 'coverSide') {
@@ -1384,10 +1486,20 @@ class Stage {
     this.camera.lookAt(this.controls.target);
   }
 
+  /* Double and Triple Sweet use a longer lens so the 3/4 view stays
+     flat, closer to a product shot. Every other view keeps the book lens. */
+  _setLens(region) {
+    const fov = region === 'poronEdge' ? 20 : 32;
+    if (this.camera.fov === fov) return;
+    this.camera.fov = fov;
+    this.camera.updateProjectionMatrix();
+  }
+
   flyTo(region, dur = 1400) {
     this.userAimed = false;
     this.filmRegion = region;
     this.underside = region === 'underside' || region === 'wedgeSheet';
+    this._setLens(region);
     const { t, d, el, az } = this.regionTarget(region);
     const p1 = new THREE.Vector3(
       t.x + Math.sin(az) * d * Math.cos(el),
@@ -1412,6 +1524,7 @@ class Stage {
     this.userAimed = false;
     this.filmRegion = region;
     this.underside = flipped;
+    this._setLens(region);
     const { t, d, el, az } = this.regionTarget(region);
     const dir1 = new THREE.Vector3(
       Math.sin(az) * Math.cos(el),
