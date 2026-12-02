@@ -6,10 +6,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { CHAPTERS, GLOSSARY } from './content.js?v=clin180';
+import { CHAPTERS, GLOSSARY } from './content.js?v=clin181';
 import { initQuiz, openQuiz, quizBlocksKeys, startCheckpoint, hasCheckpoint, quizIsCheck, resetWalkthrough } from './quiz.js?v=clin49';
 
-const ASSET_V = 'clin180';
+const ASSET_V = 'clin181';
 const catalog = await (await fetch('./catalog.json?v=' + ASSET_V)).json();
 const byPO = Object.fromEntries(catalog.map(e => [e.po, e]));
 const loader = new GLTFLoader();
@@ -975,8 +975,11 @@ class Stage {
   _darkenPoron() {
     this.holder.traverse(o => {
       if (!o.isMesh || !o.geometry?.attributes?.color || !o.geometry.index) return;
-      if (o.geometry.userData.poronDark) return;
+      if (o.geometry.getAttribute('aLayer')) return;
       const geo = o.geometry.clone();
+      // clone() shares userData with the cached GLB. Writing a flag there
+      // made the next back/forward swap skip this layer and show the old cover.
+      geo.userData = {};
       const pos = geo.attributes.position;
       const col = geo.attributes.color;
       const idx = geo.index.array;
@@ -1030,7 +1033,6 @@ class Stage {
       geo.setAttribute('aLayer', new THREE.Float32BufferAttribute(layer, 1));
       pos.needsUpdate = true;
       geo.computeBoundingSphere();
-      geo.userData.poronDark = true;
       o.geometry = geo;
       const mat = o.material;
       mat.onBeforeCompile = shader => {
